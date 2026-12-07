@@ -237,10 +237,11 @@ def get_drift_velocity_cube(cube, vlim, vlen):
     return np.array([ux, uy, uz])
 
 
-def get_thermal_velocity_cube(cube, vlim, vlen, u):
+def get_thermal_velocity_cube(cube, vlim, vlen, u, anisotropic=False):
     """
     Isotropic thermal speed sqrt((Pxx + Pyy + Pzz) / (3 n)) [m/s] about the drift u = [ux, uy, uz],
-    from the 1D projections of the cube onto each velocity axis.
+    from the 1D projections of the cube onto each velocity axis. anisotropic=True returns the per-axis
+    speeds [sqrt(Pxx / n), sqrt(Pyy / n), sqrt(Pzz / n)] instead, ordered like u.
 
     For a VDF with several populations this is their overall spread, not the width of any one of them,
     and the Hermite basis built on it is correspondingly wide.
@@ -256,6 +257,8 @@ def get_thermal_velocity_cube(cube, vlim, vlen, u):
     Pyy = np.sum(proj_y * (v_ax - u[1])**2) * dv**3
     Pzz = np.sum(proj_z * (v_ax - u[2])**2) * dv**3
 
+    if anisotropic:
+        return np.sqrt(np.array([Pxx, Pyy, Pzz]) / n)
     return np.sqrt((Pxx + Pyy + Pzz) / (3 * n))
 
 
@@ -294,6 +297,8 @@ def adaptive_transform(vdf, vlim, vlen, vth, u,
     ~eps^2*f_max, and delta measures the density misfit (int g^2 = n). Pass the physical vth in both
     modes; the scaling is done here. Coefficients from the two modes are not interchangeable.
 
+    vth is a scalar (one basis scale) or [vth_x, vth_y, vth_z] (a scale per axis, ordered like u).
+
     Cost: the contraction is split into axis passes, each cached the first time it is needed,
         Px[n]    = sum_x vdf * Hx[n]         (vlen, vlen)   O(vlen^3), once per n
         Pxy[n,m] = sum_y Px[n] * Hy[m]       (vlen,)        O(vlen^2)
@@ -308,6 +313,7 @@ def adaptive_transform(vdf, vlim, vlen, vth, u,
         order_used  number of levels computed (s + 1); the `order` for reconstruct_vdf_adaptive
         deltas      {s: delta_s}
     """
+    vth = np.broadcast_to(np.asarray(vth, dtype=float), 3)
     if sqrt_f:
         vdf = np.sqrt(np.clip(vdf, 0, None))    # Vlasiator cubes have tiny negatives (~-1e-20)
         vth = np.sqrt(2) * vth
@@ -316,9 +322,9 @@ def adaptive_transform(vdf, vlim, vlen, vth, u,
     v_ax = velocity_axis(vlim, vlen, dv)
 
     # Precompute all basis functions
-    Hx = hermite_basis(v_ax, max_order , vth, u[0])
-    Hy = hermite_basis(v_ax, max_order , vth, u[1])
-    Hz = hermite_basis(v_ax, max_order , vth, u[2])
+    Hx = hermite_basis(v_ax, max_order , vth[0], u[0])
+    Hy = hermite_basis(v_ax, max_order , vth[1], u[1])
+    Hz = hermite_basis(v_ax, max_order , vth[2], u[2])
 
     dv_vol = dv ** 3
     coeffs, deltas = {}, {}
@@ -370,17 +376,20 @@ def coeffs_into_cube(coeffs, hermite_order):
     return h_cube
 
 
-def cesaro_coeffs(coeffs, order):
+def cesaro_coeffs(coeffs, order, k=1):
     """
-    Cesaro (Fejer) mean of the Hermite series: the average of the partial sums over levels 0..order-1, which
-    amounts to weighting level s = l + m + n by (order - s) / order. Suppresses the Gibbs ringing of the truncated
-    series at the cost of smoothing it. `coeffs` is a {(l, m, n): c} dict or a dense (order,)*3 array; the result
-    has the same form. With sqrt_f the weights act on the sqrt(f) series, so reconstruct as usual afterwards.
+    Riesz-type mean of the Hermite series: level s = l + m + n is weighted by ((order - s) / order)**k, levels
+    s >= order by 0. k=1 is the Cesaro (Fejer) mean, the average of the partial sums over levels 0..order-1;
+    k=0 is the plain truncated series; larger k (any real k >= 0) smooths more. Suppresses the Gibbs ringing of the
+    truncated series at the cost of smoothing it. `coeffs` is a {(l, m, n): c} dict or a dense (order,)*3 array;
+    the result has the same form. With sqrt_f the weights act on the sqrt(f) series, so reconstruct as usual
+    afterwards.
     """
+    weight = lambda s: np.where(s < order, (np.clip(order - s, 0, None) / order) ** k, 0.0)
     if isinstance(coeffs, dict):
-        return {k: c * max(order - sum(k), 0) / order for k, c in coeffs.items()}
+        return {key: c * float(weight(sum(key))) for key, c in coeffs.items()}
     l, m, n = np.indices(coeffs.shape)
-    return coeffs * np.clip(order - (l + m + n), 0, None) / order
+    return coeffs * weight(l + m + n)
 
 
 def reconstruct_vdf_adaptive(coeffs, vlim, vlen, order, vth, u, sqrt_f=True):
@@ -390,13 +399,15 @@ def reconstruct_vdf_adaptive(coeffs, vlim, vlen, order, vth, u, sqrt_f=True):
 
     `order`, `vth`, `u` and `sqrt_f` must match the adaptive_transform call that produced `coeffs`
     (order = its order_used, or the side of a zero-padded dense spectrum). sqrt_f=True rebuilds
-    g = sqrt(f) on the sqrt(2)*vth basis and returns g**2, which is non-negative.
+    g = sqrt(f) on the sqrt(2)*vth basis and returns g**2, which is non-negative. vth: scalar or per axis
+    [vth_x, vth_y, vth_z], as in adaptive_transform.
     """
+    vth = np.broadcast_to(np.asarray(vth, dtype=float), 3)
     if sqrt_f:
         vth = np.sqrt(2) * vth
     dv = 2.0 * vlim / vlen
     v_ax = velocity_axis(vlim, vlen, dv)
-    Hx, Hy, Hz = (hermite_basis(v_ax, order, vth, u[i]) for i in range(3))
+    Hx, Hy, Hz = (hermite_basis(v_ax, order, vth[i], u[i]) for i in range(3))
     h_cube = coeffs_into_cube(coeffs, order)
     rec = np.einsum('lmn,nx,my,lz->zyx', h_cube, Hx, Hy, Hz, optimize=True)
     return rec**2 if sqrt_f else rec
