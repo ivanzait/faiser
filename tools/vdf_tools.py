@@ -23,12 +23,17 @@ from matplotlib.colors import LogNorm
 ########  VDF READER  #########
 ################################
 
+def load_sparse_vdf(cellid, reader, vlim, dv, pop="proton"):
+    vdf = reader.read_velocity_cells(cellid, pop)
+    vcellids = np.fromiter(vdf.keys(), dtype=np.int64)
+    order = np.argsort(vcellids)                      # reproducible ordering
+    vcellids = vcellids[order]
+    f = np.fromiter(vdf.values(), dtype=np.float64)[order]
+    v = reader.get_velocity_cell_coordinates(vcellids)
+    ijk = np.round((v + vlim - dv / 2) / dv).astype(np.int32)
+    return {"v": v, "ijk": ijk, "f": np.clip(f, 0.0, None)}
+
 def get_vdf_parameters(reader):    
-    """
-    Velocity mesh of the proton population as (vlim, vlen, dv): vlen = 4 x the number of blocks per
-    axis (Vlasiator blocks are 4x4x4 velocity cells), vlim = |vx_min|, dv = cell size. Assumes a cubic
-    mesh symmetric about 0.
-    """
     extents = reader.get_velocity_mesh_size(pop="proton")
     nx = int(extents[0] * 4)
     vx_min, vy_min, vz_min, vx_max, vy_max, vz_max = reader.get_velocity_mesh_extent(pop="proton")
@@ -68,22 +73,9 @@ def get_nearest_vdf_cellid(reader, coords=None, pop="proton"):
 
 
 def velocity_axis(vlim, vlen, dv):
-    """
-    Cell-centre velocity axis, v[i] = -vlim + dv/2 + i*dv, matching the binning in build_cube.
-
-    Not np.linspace(-vlim, vlim, vlen): its spacing is 2*vlim/(vlen-1), so the points miss the cell
-    centres and the discrete normalisation of the Hermite basis breaks.
-    """
-    
     return -vlim + dv / 2.0 + np.arange(vlen) * dv
 
-
 def get_sparse_threshold(reader, pop="proton"):
-    """
-    Sparsity threshold `<pop>_sparse.minValue` from the run config. Vlasiator keeps a 4x4x4 velocity
-    block only if some cell in it reaches this value (or a neighbouring block does); every cell of a kept
-    block is stored, including values below the threshold (the halo).
-    """
     cfg = reader.get_config()
     return float(cfg[f'{pop}_sparse']['minValue'][0])
 
@@ -134,35 +126,18 @@ def build_cube(cellid, reader, vlim, vlen, dv):
 
 
 def get_vdf_bounding_box(cube, vlim, vlen):   
-    """
-    Axis-aligned box of everything stored for the cell (f > 0, halo included), used to crop a
-    reconstruction to the data region with apply_bounding_box. The box cannot be recovered from the
-    coefficients, so it has to be stored with them. For Vlasiator data it is block-aligned.
-
-    Returns None for an empty cube, otherwise a dict:
-        idx       ((iz0, iz1), (iy0, iy1), (ix0, ix1))   inclusive index bounds
-        vel       the same bounds as cell-centre velocities [m/s]
-        n_active  number of cells with f > 0
-    """
     mask = cube > 0 
     if not mask.any():
         return None
-
     iz_idx, iy_idx, ix_idx = np.nonzero(mask)
     idx_bounds = tuple((int(i.min()), int(i.max())) for i in (iz_idx, iy_idx, ix_idx))
-
     dv = 2 * vlim / vlen
     v_ax = velocity_axis(vlim, vlen, dv)
     vel_bounds = tuple((float(v_ax[lo]), float(v_ax[hi])) for lo, hi in idx_bounds)
-
     return {'idx': idx_bounds, 'vel': vel_bounds, 'n_active': int(mask.sum())}
 
 
 def apply_bounding_box(cube, idx_bounds):
-    """
-    Copy of `cube` with everything outside the index box `idx_bounds`
-    (get_vdf_bounding_box()['idx']) set to 0.
-    """
     out = np.zeros_like(cube)
     (iz0, iz1), (iy0, iy1), (ix0, ix1) = idx_bounds
     out[iz0:iz1 + 1, iy0:iy1 + 1, ix0:ix1 + 1] = cube[iz0:iz1 + 1, iy0:iy1 + 1, ix0:ix1 + 1]
@@ -392,6 +367,39 @@ def cesaro_coeffs(coeffs, order, k=1):
     return coeffs * weight(l + m + n)
 
 
+def riesz_order(coeffs, order, delta, vth, dv):
+    """
+    Riesz order k of the hybrid inverse (cesaro_coeffs(..., k=k)) from the stored data and the mesh step dv:
+        k = 1 + 2 min(1, eps / eps_res)
+    between k = 1 (Cesaro) for a Maxwellian, whose series is level 0 only, and k = 3 for a beam whose thermal speed
+    is the mesh step: the colder the structure, the more energy the series holds at its cutoff and the stronger
+    its ringing, which a higher k damps.
+        eps     = (E_{N-2} + E_{N-1}) / (2 n)      energy of the last two levels (E_s = sum of c^2 over level s),
+                                                    relative to the stored density n = sum c^2 / (1 - delta^2)
+        eps_res = 4 sqrt(2/pi) sqrt(N) r^3 exp(-2 N r^2),  r = dv / vth
+                                                    the same for a Maxwellian beam of thermal speed dv (WKB: level s
+                                                    holds the wavenumbers q with 2 vth^2 q^2 + xi^2 = 2 s + 3)
+    `coeffs` is a {(l, m, n): c} dict or a dense (order,)*3 array, as in cesaro_coeffs; N = order; vth is the stored
+    (isotropic) thermal velocity of f.
+    """
+    if order < 2:
+        return 1.0
+    E = np.zeros(order)
+    if isinstance(coeffs, dict):
+        for key, c in coeffs.items():
+            if sum(key) < order:
+                E[sum(key)] += c * c
+    else:
+        lvl = np.add.outer(np.add.outer(np.arange(coeffs.shape[0]), np.arange(coeffs.shape[1])),
+                           np.arange(coeffs.shape[2]))
+        np.add.at(E, lvl[lvl < order], np.asarray(coeffs)[lvl < order] ** 2)
+    n = E.sum() / (1.0 - delta ** 2)
+    r = dv / vth
+    eps = 0.5 * (E[-2] + E[-1]) / n
+    eps_res = 4.0 * np.sqrt(2.0 / np.pi) * np.sqrt(order) * r ** 3 * np.exp(-2.0 * order * r ** 2)
+    return 1.0 + 2.0 * min(1.0, eps / eps_res)
+
+
 def reconstruct_vdf_adaptive(coeffs, vlim, vlen, order, vth, u, sqrt_f=True):
     """
     VDF cube from a coefficient dict: f[z, y, x] = sum C[l, m, n] Hz[l](z) Hy[m](y) Hx[n](x), done as
@@ -447,3 +455,47 @@ def reconstruction_metrics(cube, rec, sp_th, dv, n_coeffs=None):
         stored = int(np.count_nonzero(cube))
         out.update(stored_cells=stored, n_coeffs=int(n_coeffs), compression=stored / n_coeffs)
     return out
+
+
+
+########################################
+########    READER HERMITE     #########
+########################################
+
+def canonical_keys(order):
+    """(l, m, n) of the coefficients of shells 0..order-1 in file order."""
+    return [(l, m, s - l - m) for s in range(order) for l in range(s + 1) for m in range(s + 1 - l)]
+
+def n_coeffs(order):
+    """Number of coefficients per cell, same convention as canonical_keys."""
+    return np.array([len(canonical_keys(int(N))) for N in np.atleast_1d(order)], dtype=np.int64)
+
+def read_spectra(reader, pop="proton"):
+    """All Hermite data of one bulk_compressed file, read once."""
+    ids    = np.atleast_1d(reader.read(name=pop, tag="CELLSWITHHERMITE")).astype(np.int64)
+    order  = np.atleast_1d(reader.read(name=pop, tag="HERMITEORDER")).astype(np.int64)
+    meta   = np.asarray(reader.read(name=pop, tag="HERMITEMETA"), dtype=np.float64).reshape(-1, 5)
+    coeffs = np.asarray(reader.read(name=pop, tag="HERMITECOEFFS"), dtype=np.float64).ravel()
+
+    start = np.concatenate([[0], np.cumsum(n_coeffs(order))])
+    assert start[-1] == coeffs.size, f"{reader.file_name}: coefficient count mismatch"
+
+    return {"ids": ids, "order": order, "u": meta[:, :3], "vth": meta[:, 3], "delta": meta[:, 4],
+            "coeffs": coeffs, "start": start, "row": {int(c): k for k, c in enumerate(ids)}}
+
+
+def get_cell_spectra(S, cellid):
+    """Spectrum of one spatial cell."""
+    k = S["row"][int(cellid)]
+    N = int(S["order"][k])
+    return {"N": N, "u": S["u"][k], "vth": S["vth"][k], "delta": S["delta"][k],
+            "lmn": np.array(canonical_keys(N)),              # (K,3)
+            "c":   S["coeffs"][S["start"][k]:S["start"][k + 1]]}   # (K,)
+
+
+
+
+
+
+
+

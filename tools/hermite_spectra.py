@@ -60,21 +60,30 @@ class SpectraFile:
         c = self.coeffs[self.offsets[k]:self.offsets[k + 1]]
         return N, self.meta[k, :3].copy(), float(self.meta[k, 3]), float(self.meta[k, 4]), dict(zip(canonical_keys(N), c))
 
-    def reconstruct(self, cellid, vlim, vlen, sp_th=None, mode='plain'):
+    def reconstruct(self, cellid, vlim, vlen, sp_th=None, mode='plain', k=None):
         """
         f[iz, iy, ix] of one cell on the (vlim, vlen) mesh.
             mode='plain'   g = truncated series, f = g^2
-            mode='hybrid'  as the Vlasiator roundtrip: Cesaro (C,1) mean defines the sparsity contour (>= sp_th),
-                           plain series inside it, Cesaro values outside
+            mode='hybrid'  as the Vlasiator roundtrip: the Riesz mean of order k (level s weighted by (1 - s/N)^k;
+                           k=None: vt.riesz_order from the stored spectrum and the mesh step, k=1: Cesaro) defines
+                           the sparsity contour (>= sp_th) and the block mask; plain series inside the contour, Riesz
+                           values in the rest of the mask; then rescaled to the stored density
+                           n = sum c^2 / (1 - delta^2)
         With sp_th, Vlasiator's block mask (blocks with a cell >= sp_th, plus one block around them) is applied.
         """
-        N, u, vth, _, coeffs = self.cell(cellid)
+        N, u, vth, delta, coeffs = self.cell(cellid)
         plain = vt.reconstruct_vdf_adaptive(coeffs, vlim, vlen, N, vth, u, sqrt_f=True)
         if mode == 'plain':
             return plain if sp_th is None else vt.apply_block_mask(plain, sp_th)
         if mode == 'hybrid':
             if sp_th is None:
                 raise ValueError("mode='hybrid' needs sp_th")
-            ces = vt.reconstruct_vdf_adaptive(vt.cesaro_coeffs(coeffs, N), vlim, vlen, N, vth, u, sqrt_f=True)
-            return np.where(ces >= sp_th, plain, vt.apply_block_mask(ces, sp_th))
+            dv = 2.0 * vlim / vlen
+            if k is None:
+                k = vt.riesz_order(coeffs, N, delta, vth, dv)
+            win = vt.reconstruct_vdf_adaptive(vt.cesaro_coeffs(coeffs, N, k=k), vlim, vlen, N, vth, u, sqrt_f=True)
+            f = np.where(win >= sp_th, plain, vt.apply_block_mask(win, sp_th))
+            n = sum(c * c for c in coeffs.values()) / (1.0 - delta ** 2)
+            total = f.sum() * dv ** 3
+            return f * (n / total) if total > 0 else f
         raise ValueError(f'unknown mode {mode!r}')
