@@ -1,0 +1,500 @@
+\documentclass[11pt]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,bm,booktabs,graphicx}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{tcolorbox}
+\tcbuselibrary{breakable}
+\usepackage[hidelinks]{hyperref}
+
+% ---------- boxes ----------
+\newtcolorbox{step}[1]{breakable, colback=blue!4, colframe=blue!55!black, fonttitle=\bfseries, title={#1}}
+\newtcolorbox{intuition}{breakable, colback=orange!6, colframe=orange!75!black, fonttitle=\bfseries,
+  title={Intuition}}
+\newtcolorbox{keyresult}[1]{breakable, colback=green!5, colframe=green!45!black, fonttitle=\bfseries, title={#1}}
+\newtcolorbox{caveat}{breakable, colback=red!3, colframe=red!55!black, fonttitle=\bfseries, title={Caveats}}
+
+% ---------- notation ----------
+\newcommand{\fsp}{f_{\mathrm{sp}}}
+\newcommand{\vv}{\mathbf v}
+\newcommand{\uu}{\mathbf u}
+\newcommand{\qq}{\mathbf q}
+\newcommand{\xxi}{\bm\xi}
+\newcommand{\dd}{\,\mathrm d}
+\newcommand{\Eb}{\bar E_N}
+
+\title{Inverse Hermite transform of $\sqrt f$:\\
+  Parseval bookkeeping, windowed series and the height of their tails\\[3pt]
+  \large working note, 9 December 2026}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{keyresult}{The pipeline at a glance}
+\textbf{Forward} (Vlasiator, unchanged)
+\begin{enumerate}
+  \item[\textbf{1.}] Expand $g=\sqrt f$ in 3D Hermite functions of scale $s=\sqrt2\,v_{th}$ centred at the bulk
+        velocity $\uu$ (Sec.~\ref{sec:basis}).
+  \item[\textbf{2.}] Add shells $\ell=l+m+n$ one by one; stop when the Parseval error $\delta_\ell<$ tol or at the order
+        cap. Store $c_{lmn}$, $N$, $\delta=\delta_{N-1}$, $\uu$, $v_{th}$ (Sec.~\ref{sec:delta}).
+\end{enumerate}
+\textbf{Inverse} (hybrid, Vlasiator round trip f02fbd7d)
+\begin{enumerate}
+  \item[\textbf{3.}] The density is known exactly from the stored numbers: $n=\sum c^2/(1-\delta^2)$
+        (Sec.~\ref{sec:density}).
+  \item[\textbf{4.}] The plain series $g_N$ is a sharp low-pass filter in local wavenumber; unresolved structure rings
+        (Sec.~\ref{sec:plain}).
+  \item[\textbf{5.}] A windowed (Riesz) series $g_k$, weights $(1-\ell/N)^k$, $k=1$ Ces\`aro, rings less but smooths
+        more (Sec.~\ref{sec:window}).
+  \item[\textbf{6.}] Hybrid: the windowed series sets the support ($f_k\ge\fsp$ + one block), the plain series fills it,
+        the windowed series fills the halo; finally rescale to $n$ (Sec.~\ref{sec:hybrid}).
+\end{enumerate}
+\textbf{Open problem}
+\begin{enumerate}
+  \item[\textbf{7.}] Step 6 fails when the windowed tail itself stays above $\fsp$. Predict the tail height
+        $H_k(r)$ from the stored data, before reconstructing (Sec.~\ref{sec:predict}).
+\end{enumerate}
+\end{keyresult}
+
+\paragraph{Notation.} $\vv$ velocity, $\uu$ bulk velocity, $v_{th}^2=(P_{xx}+P_{yy}+P_{zz})/(3n)$ (pressure without
+the mass), $s=\sqrt2\,v_{th}$ the basis scale, $\xxi=(\vv-\uu)/s$. Multi-index $\alpha=(l,m,n)$ (indices of $v_z,v_y,v_x$
+as in the code), shell $\ell=|\alpha|=l+m+n$ (labelled $s$ in the figures; here $s$ is the basis scale). $N$ = number
+of shells kept, $\ell=0,\dots,N-1$. $\fsp$ = sparsity threshold (sp\_th). Fourier convention
+$\hat g(\qq)=\int g\,e^{-i\qq\cdot\vv}\dd^3v$, $\int|g|^2\dd^3v=(2\pi)^{-3}\int|\hat g|^2\dd^3q$; $\qq$ is a wavevector
+in velocity space, units s\,m$^{-1}$. The Riesz order is $k$ (not a wavenumber).
+
+%==========================================================================================================
+\section{The basis: Hermite functions of the local Maxwellian}\label{sec:basis}
+
+\begin{step}{Step 1 --- expand $g=\sqrt f$, not $f$}
+\begin{equation}
+  g(\vv)=\sqrt{f(\vv)}=\sum_{\alpha}c_\alpha\,\varphi_\alpha(\vv),\qquad
+  c_\alpha=\int g\,\varphi_\alpha\dd^3v,\qquad
+  \varphi_{lmn}(\vv)=\varphi_l(v_z)\,\varphi_m(v_y)\,\varphi_n(v_x),
+  \label{eq:expansion}
+\end{equation}
+\begin{equation}
+  \varphi_n(v)=\frac{H_n(\xi)\,e^{-\xi^2/2}}{\sqrt{2^n n!\sqrt\pi\,s}},\qquad \xi=\frac{v-u}{s},\qquad
+  s=\sqrt2\,v_{th}.
+  \label{eq:hermite}
+\end{equation}
+Tetrahedral truncation: keep the shells $\ell<N$, i.e.\ $N(N+1)(N+2)/6$ coefficients (6545 for $N=33$).
+\end{step}
+
+\paragraph{Orthonormality.} With the physicists' Hermite polynomials $H_n$, $\int H_nH_m e^{-\xi^2}\dd\xi
+=2^nn!\sqrt\pi\,\delta_{nm}$; dividing by the normalisation in \eqref{eq:hermite} and using $\dd v=s\dd\xi$ gives
+$\int\varphi_n\varphi_m\dd v=\delta_{nm}$, and the products are orthonormal in 3D.
+
+\paragraph{A Maxwellian is one coefficient.} For $f_M=n(2\pi v_{th}^2)^{-3/2}\exp(-|\vv-\uu|^2/2v_{th}^2)$,
+\begin{equation}
+  g_M=\sqrt{f_M}=\sqrt n\,(2\pi v_{th}^2)^{-3/4}e^{-|\vv-\uu|^2/4v_{th}^2}.
+\end{equation}
+With $s=\sqrt2\,v_{th}$: $e^{-|\xxi|^2/2}=e^{-|\vv-\uu|^2/4v_{th}^2}$ and $(\sqrt\pi s)^{-3/2}=(2\pi v_{th}^2)^{-3/4}$,
+so $\varphi_{000}=(\sqrt\pi s)^{-3/2}e^{-|\xxi|^2/2}$ and
+\begin{equation}
+  g_M=\sqrt n\;\varphi_{000},\qquad c_{000}=\sqrt n,\quad\text{all other }c_\alpha=0.
+\end{equation}
+This is why the scale is $\sqrt2\,v_{th}$ and not $v_{th}$: $\sqrt f$ of a Maxwellian is $\sqrt2$ times wider than $f$.
+
+\paragraph{The oscillator picture.} Each $\varphi_n$ solves $-\varphi''+\xi^2\varphi=(2n+1)\varphi$, so the 3D products
+are eigenfunctions of the isotropic oscillator,
+\begin{equation}
+  \big(-s^2\nabla_v^2+|\xxi|^2\big)\varphi_\alpha=(2\ell+3)\,\varphi_\alpha .
+  \label{eq:oscillator}
+\end{equation}
+All $(\ell+1)(\ell+2)/2$ functions of a shell share the ``energy'' $2\ell+3$: a shell is a rotation-invariant unit, which
+is why the truncation and the windows act on whole shells.
+
+\begin{intuition}
+The basis is ``local Maxwellian $+$ corrections''. Shell 0 is the Maxwellian with the cell's own $n$, $\uu$, $v_{th}$;
+shell $\ell$ adds structure on velocity scales $\sim s/\sqrt{2\ell}$. Expanding $\sqrt f$ instead of $f$ buys three things:
+(i) the reconstruction $f=g^2$ is never negative; (ii) $\int g^2\dd^3v=\int f\dd^3v=n$, so the $L_2$ bookkeeping of the
+series \emph{is} the particle bookkeeping (Sec.~\ref{sec:density}); (iii) an error $\epsilon$ in $g$ becomes $\epsilon^2$
+in $f$ far from the VDF, so ringing is pushed down by the square.
+\end{intuition}
+
+%==========================================================================================================
+\section{The adaptive order: the Parseval $\delta$}\label{sec:delta}
+
+\begin{step}{Step 2 --- add shells until the Parseval error is below the tolerance}
+After shell $\ell$ the relative $L_2$ error of the truncated series of $g$ is known without reconstructing:
+\begin{equation}
+  \delta_\ell^2=\frac{\|g-g_{\ell+1}\|^2}{\|g\|^2}=1-\frac{1}{\|g\|^2}\sum_{|\alpha|\le\ell}c_\alpha^2,
+  \qquad \|g\|^2=\sum_{\rm cells}g^2\,\Delta v^3 .
+  \label{eq:delta}
+\end{equation}
+Stop at the first $\ell>2$ with $\delta_\ell<$ tol (0.005 in the runs) or at the cap ($N=33$). Store
+$\delta=\delta_{N-1}$ with the coefficients.
+\end{step}
+
+\paragraph{Derivation.} The Hermite functions are complete in $L_2$, so $g=\sum_\alpha c_\alpha\varphi_\alpha$ and
+Parseval gives $\|g\|^2=\sum_{\rm all}c_\alpha^2$. The error of the truncated series is the dropped part,
+$g-g_N=\sum_{|\alpha|\ge N}c_\alpha\varphi_\alpha$, with norm $\|g-g_N\|^2=\sum_{|\alpha|\ge N}c_\alpha^2
+=\|g\|^2-\sum_{|\alpha|<N}c_\alpha^2$. Dividing by $\|g\|^2$ gives \eqref{eq:delta}. Each shell adds a non-negative
+energy, so $\delta_\ell$ only decreases and the loop can stop at the first crossing.
+
+\begin{intuition}
+$\delta^2$ is the fraction of the ``energy'' of $g$ the stored series cannot represent. Because
+$\|g\|^2=n$, it is also the fraction of \emph{particles} missing from $f_N=g_N^2$ (next section). $\delta$ is an
+$L_2$ measure, dominated by where $g$ is large (the core); it says nothing directly about the tails, where $\fsp$ lives.
+That gap between ``globally small error'' and ``locally wrong support'' is the whole problem of Secs.~4--7.
+\end{intuition}
+
+\paragraph{Remarks.} (i) On the velocity grid the sums replace integrals; orthonormality holds while the basis
+oscillations are resolved ($s/\sqrt{2N}\gtrsim$ a few $\Delta v$) and the box contains the basis ball
+(Sec.~\ref{sec:plain}). (ii) In the reconnection runs the cap is reached in 79--97\,\% of the cells, so $\delta$ is
+usually the error at $N=33$, not the tolerance.
+
+%==========================================================================================================
+\section{Density from the stored data, and the rescale}\label{sec:density}
+
+\begin{step}{Step 3 --- the stored numbers fix the density exactly}
+\begin{equation}
+  n=\frac{\sum_{|\alpha|<N}c_\alpha^2}{1-\delta^2},
+  \qquad
+  \int f_N\dd^3v=\int g_N^2\dd^3v=\sum_{|\alpha|<N}c_\alpha^2=n\,(1-\delta^2).
+  \label{eq:density}
+\end{equation}
+Any reconstruction $\tilde f$ kept on a support (Step 6) is rescaled to it:
+$\tilde f\;\to\;\tilde f\;n\big/\!\int\tilde f\dd^3v$.
+\end{step}
+
+\paragraph{Derivation.} $\|g\|^2=\int g^2=\int f=n$, and \eqref{eq:delta} at $\ell=N-1$ reads
+$\delta^2=1-\sum c^2/n$; solve for $n$. The second identity is orthonormality: $\int(\sum c_\alpha\varphi_\alpha)^2
+=\sum c_\alpha^2$. So the plain reconstruction is \emph{always} short of particles by the factor $1-\delta^2$, and the
+shortfall is known.
+
+\paragraph{What the rescale does not change.} A constant factor cancels in every normalised moment:
+\begin{equation}
+  \mathbf V=\frac{\int\vv\,\tilde f}{\int\tilde f},\qquad
+  T=\frac{m\int|\vv-\mathbf V|^2\tilde f}{3k_B\int\tilde f}
+  \quad\text{are unchanged;}\qquad
+  n\ \text{is corrected, and with it}\ P=nk_BT .
+\end{equation}
+This is why, on the TSI set, the rescale took the pressure error from 12.8\,\% to 1.5\,\% (median) and left $\Delta\mathbf
+V$, $\Delta T$ as they were (note\_spectral\_windows, riesz branch).
+
+\paragraph{Example (Fig.~\ref{fig:inverse1}).} Two-stream run, $t=0$, cell 32, $N=33$, tol 0.005: $\delta=0.333$,
+$\sum c^2=0.889\,n$; the kept hybrid holds a little less than that (mask, Ces\`aro halo), and the rescale factor is
+$\times1.147$. The recovered $n$ equals the density of the original cube to $6\times10^{-14}$ (double precision offline;
+with the stored float32 values the limit is $\sim10^{-7}$).
+
+\begin{intuition}
+We always know \emph{how many} particles there are, even when we cannot say exactly \emph{where} they are. The rescale
+hands the missing ones out in proportion to the shape we did reconstruct: free, exact in $n$, and neutral for
+$\mathbf V$ and $T$. It cannot repair a wrong shape: in Fig.~\ref{fig:inverse1} the hybrid peak is 0.38 of the original
+and only rises to 0.44.
+\end{intuition}
+
+%==========================================================================================================
+\section{The plain series is a sharp low-pass filter}\label{sec:plain}
+
+\begin{step}{Step 4 --- truncation at $N$ = cutoff in local wavenumber}
+Locally the shells $\ell<N$ contain the wavevectors up to
+\begin{equation}
+  \kappa(\vv)=\frac{\sqrt{2N+3-|\xxi|^2}}{s},\qquad
+  \text{basis ball } |\vv-\uu|<R_N=s\sqrt{2N+3},\qquad
+  \text{resolution}\ \sim\pi/\kappa .
+  \label{eq:kappa}
+\end{equation}
+The plain series is $g_N=P_N g$ with the projector kernel $P_N(\vv,\vv')=\sum_{|\alpha|<N}\varphi_\alpha(\vv)
+\varphi_\alpha(\vv')$, locally the ideal ball filter of radius $\kappa$ in $\qq$-space.
+\end{step}
+
+\paragraph{Derivation (WKB).} Write \eqref{eq:oscillator} for a shell-$\ell$ function locally as a plane wave
+$e^{i\qq\cdot\vv}$: $s^2|\qq|^2+|\xxi|^2=2\ell+3$. A shell is therefore a sphere $|\qq|=\sqrt{2\ell+3-|\xxi|^2}/s$ in
+local wavenumber, and the shells $\ell<N$ fill the ball $|\qq|<\kappa(\vv)$ of \eqref{eq:kappa}. Where $|\xxi|^2>2N+3$
+(outside the turning radius $R_N$) all kept functions decay like Gaussians: nothing, including ringing, reaches
+beyond $R_N$. In the middle of the ball the series is locally a Fourier series with the cutoff $\kappa$, and
+$P_N$ acts like the ideal filter $\hat P(\qq)=\mathbf 1(|\qq|<\kappa)$, whose kernel (App.~\ref{app:kernel}, $k=0$) is
+\begin{equation}
+  K_0(r)=\frac{\kappa^3}{(2\pi)^{3/2}}\,\frac{J_{3/2}(\kappa r)}{(\kappa r)^{3/2}},\qquad
+  K_0(0)=\frac{\kappa^3}{6\pi^2},\qquad |K_0(r)|\lesssim K_0(0)\,\frac{3}{(\kappa r)^2}.
+  \label{eq:k0}
+\end{equation}
+
+\paragraph{Numbers for the example.} $v_{th}=135.9$\,km/s, $s=192$\,km/s, $N=33$; at the beams
+($|\vv-\uu|\approx230$\,km/s, $|\xxi|^2\approx1.4$): $\kappa\approx0.043$\,(km/s)$^{-1}$, $1/\kappa\approx23$\,km/s,
+resolution $\pi/\kappa\approx73$\,km/s, $R_N\approx1600$\,km/s.
+
+\begin{intuition}
+A truncated series cannot draw anything sharper than $\sim\pi/\kappa$. Structure narrower than that (a cold beam, a
+steep edge) is replaced by the filter kernel itself, and the kernel of a sharp cutoff has slowly decaying side lobes:
+Gibbs rings, here decaying only as $r^{-2}$ in $g$, $r^{-4}$ in $f$. Because $f=g^2$, every zero of the ringing
+$g_N$ becomes a notch in $\log f$, which is why the plain curve in Fig.~\ref{fig:inverse1} looks like a comb.
+\end{intuition}
+
+%==========================================================================================================
+\section{Windowed series: Ces\`aro and Riesz means}\label{sec:window}
+
+\begin{step}{Step 5 --- taper the shells instead of cutting them}
+\begin{equation}
+  g_k(\vv)=\sum_{|\alpha|<N}\Big(1-\frac{|\alpha|}{N}\Big)^{k}c_\alpha\,\varphi_\alpha(\vv),
+  \qquad k=0\ \text{plain},\quad k=1\ \text{Ces\`aro (Fej\'er)},\quad k>1\ \text{Riesz}.
+  \label{eq:riesz}
+\end{equation}
+Locally this is the Bochner--Riesz filter $\hat K_k(\qq)=a^k(1-|\qq|^2/\kappa^2)_+^k$, with
+$a=(2N+3-|\xxi|^2)/2N\approx1$, and kernel
+\begin{equation}
+  K_k(r)=a^k\,\frac{\kappa^3\,2^k\,\Gamma(k+1)}{(2\pi)^{3/2}}\,\frac{J_{3/2+k}(\kappa r)}{(\kappa r)^{3/2+k}},
+  \qquad
+  \frac{|K_k(r)|}{K_k(0)}\lesssim\frac{(2k+3)!!}{(\kappa r)^{2+k}}\quad(\kappa r\gg1).
+  \label{eq:kk}
+\end{equation}
+Main lobe radius $r_k=j_{3/2+k,1}/\kappa$ (first zero of $J_{3/2+k}$); peak
+$K_k(0)=a^k\kappa^3\,2^kk!/\big(2\pi^2(2k+3)!!\big)$.
+\end{step}
+
+\paragraph{Ces\`aro is the average of the partial sums.} Shell $\ell$ appears in the partial sums $g_M$ with
+$M=\ell+1,\dots,N$, i.e.\ $N-\ell$ times, so
+\begin{equation}
+  \frac1N\sum_{M=1}^{N}g_M=\sum_{\ell<N}\frac{N-\ell}{N}\sum_{|\alpha|=\ell}c_\alpha\varphi_\alpha ,
+\end{equation}
+which is \eqref{eq:riesz} with $k=1$: weight $1-\ell/N$ per shell, as in \texttt{cesaro\_coeffs}. Riesz means of
+order $k$ replace $1-\ell/N$ by its power $k$ (any real $k\ge0$).
+
+\paragraph{From shells to wavenumbers.} With the WKB relation $2\ell+3=s^2|\qq|^2+|\xxi_0|^2$ near a point $\xxi_0$,
+\begin{equation}
+  1-\frac{\ell}{N}=\frac{2N+3-|\xxi_0|^2-s^2|\qq|^2}{2N}
+  =\underbrace{\frac{2N+3-|\xxi_0|^2}{2N}}_{a}\Big(1-\frac{|\qq|^2}{\kappa_0^2}\Big),\qquad
+  \kappa_0=\kappa(\vv_0).
+\end{equation}
+So the Hermite--Riesz weight is, locally, exactly the Bochner--Riesz multiplier $(1-|\qq|^2/\kappa^2)^k$ of harmonic
+analysis, times $a^k\approx1$ (for the beams of the example $a=1.02$). Its kernel follows from the radial Fourier
+transform and Sonine's integral (App.~\ref{app:kernel}); the far-field bound uses
+$J_\nu(z)\simeq\sqrt{2/\pi z}\cos(z-\nu\pi/2-\pi/4)$ and $2^{\nu}\Gamma(\nu+1)\sqrt{2/\pi}=(2k+3)!!$ for $\nu=3/2+k$.
+
+\begin{center}\small
+\begin{tabular}{cccccc}
+\toprule
+$k$ & window & lobe $\kappa r_k=j_{3/2+k,1}$ & peak $K_k(0)/K_0(0)$ & far field $(2k+3)!!\,(\kappa r)^{-(2+k)}$ &
+$\int|K_k|\dd^3r$\\
+\midrule
+0 & plain    & 4.49  & 1     & $3\,(\kappa r)^{-2}$       & diverges (linearly)\\
+1 & Ces\`aro & 5.76  & 0.40  & $15\,(\kappa r)^{-3}$      & diverges (log): critical\\
+2 & Riesz    & 6.99  & 0.23  & $105\,(\kappa r)^{-4}$     & finite\\
+3 & Riesz    & 8.18  & 0.15  & $945\,(\kappa r)^{-5}$     & finite\\
+4 & Riesz    & 9.36  & 0.11  & $10395\,(\kappa r)^{-6}$   & finite\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{The critical index.} In 3D $\int|K_k|\dd^3r$ converges iff $2+k>3$, i.e.\ $k>1$. Ces\`aro sits exactly at
+the critical index $(d-1)/2=1$: its kernel tail decays as $r^{-3}$, just as fast as the volume of a shell grows, so the
+leaked mass grows like $\ln N$ and Gibbs is not uniformly controlled. This is Thangavelu's critical index for Riesz
+means of $d$-dimensional Hermite expansions \cite{thangavelu2} (localisation needs $k>(3d-2)/6=7/6$).
+
+\begin{intuition}
+Smooth in frequency $\Leftrightarrow$ fast decay in space. A hard cutoff (plain) has a jump in $\hat K$ and the slowest
+tails; the Ces\`aro taper makes $\hat K$ continuous (tails $r^{-3}$); each further power of $(1-\ell/N)$ makes it one
+derivative smoother and buys one more power of $r$. The price is resolution: the lobe widens ($4.5\to9.4$ in
+$\kappa r$) and the peak of anything unresolved drops (to 0.40 for Ces\`aro). In Fig.~\ref{fig:inverse1} the Ces\`aro
+peak is indeed several times lower than the plain peak in $f$ (the point-source value is $0.40^2=0.16$; the beams are
+only partly unresolved). The prefactor $(2k+3)!!$ grows fast: a stronger window decays faster but starts its decay from
+further out.
+\end{intuition}
+
+%==========================================================================================================
+\section{The hybrid reconstruction and how it fails}\label{sec:hybrid}
+
+\begin{step}{Step 6 --- windowed series for the support, plain series for the inside, rescale}
+With $f_N=g_N^2$ and $f_C=g_1^2$ (Ces\`aro) on the velocity mesh of $4^3$-cell blocks:
+\begin{align}
+  \text{contour}\quad & C=\{\vv:\ f_C(\vv)\ge\fsp\},\\
+  \text{mask}\quad & M=\text{blocks with a cell in }C,\ \text{dilated by one block in all 26 directions},\\
+  \text{hybrid}\quad & \tilde f=\begin{cases} f_N & \text{in } C\ \text{(core)}\\ f_C & \text{in }M\setminus C\
+    \text{(halo)}\\ 0 & \text{outside }M\end{cases},\qquad
+  \tilde f\;\to\;\tilde f\,\frac{n}{\int\tilde f\dd^3v},\quad n\ \text{from \eqref{eq:density}}.
+\end{align}
+\end{step}
+
+\begin{intuition}
+Two series, two jobs. The plain series is the sharpest estimate of the core but rings; the windowed series is
+blurrier but its tails are lower and smoother, so it is the better \emph{detector} of where the VDF ends. The contour
+is drawn on the detector, the core is filled with the sharp estimate, the halo keeps the detector's smooth fall-off so
+that the edge does not jump, and the rescale restores the particle count.
+\end{intuition}
+
+\paragraph{Failure mode.} The contour $C$ contains every point where the \emph{windowed tail} is above $\fsp$,
+whether or not the VDF is there. If the ringing of the windowed series exceeds $\fsp$ out to a radius $r^\ast$ larger
+than the true support, $C$ is too large, the core is filled with the plain series, and its rings survive as extra blocks.
+At $t=0$, $N=33$ (Fig.~\ref{fig:inverse1}) the Ces\`aro series stays above $\fsp$ almost across the whole box: the core
+covers nearly everything. To decide the window (or whether to trust $C$ at all) we need the height of the windowed tail
+\emph{before} reconstructing.
+
+\begin{figure}[h]
+\centering
+\IfFileExists{../plots/publication/inverse1.pdf}
+  {\includegraphics[width=\linewidth]{../plots/publication/inverse1.pdf}}
+  {\fbox{\parbox{0.9\linewidth}{\centering plots/publication/inverse1.pdf (publication/plot\_inverse1.py)}}}
+\caption{Two-stream run, $t=0$, cell 32, $N=33$, tol 0.005 (\texttt{publication/plot\_inverse1.py}).
+Left: Ces\`aro weights; middle: shell energy of the plain and Ces\`aro spectra; right: cut along $v_x$ through the maximum:
+original, plain, Ces\`aro, hybrid before and after the rescale ($\times1.147$), $\fsp$, core shaded; inset: the peak
+on a linear scale.}
+\label{fig:inverse1}
+\end{figure}
+
+%==========================================================================================================
+\section{Predicting the height of the windowed tail}\label{sec:predict}
+
+\begin{keyresult}{Step 7 --- tail height from the stored spectrum (proposal, to be tested)}
+Far from a compact source at $\vv_0$ (local cutoff $\kappa_0$, $a$ as above), the envelope of the windowed $f_k=g_k^2$
+at distance $r$ is
+\begin{equation}
+  H_k(r)=C_k\;s^2\kappa_0^5\,\Eb\;(\kappa_0r)^{-2(2+k)},\qquad
+  C_k=\frac{a^{2k}\,\Gamma(k+1)^2\,4^k}{2\pi^2},\qquad \kappa_0r\gtrsim j_{3/2+k,1},
+  \label{eq:H}
+\end{equation}
+with $\Eb$ the shell energy $E_\ell=\sum_{|\alpha|=\ell}c_\alpha^2$ at the cutoff (averaged over the last modulation
+period of the spectrum). With the ringing dynamic range $\Lambda=s^2\kappa_0^5\Eb/\fsp$ the tail falls below $\fsp$ at
+\begin{equation}
+  \kappa_0r_k^\ast=\max\Big[\,j_{3/2+k,1},\ \big(C_k\Lambda\big)^{1/(2(2+k))}\Big].
+  \label{eq:rstar}
+\end{equation}
+The contour $C$ is meaningful only if $r_k^\ast$ is not larger than the true support. Every quantity comes from the
+stored data ($s$, $N$, $\uu$, $E_\ell$) and the simulation's $\fsp$; there is no fitted constant.
+\end{keyresult}
+
+The derivation has three links: (a) the far field of $g_k$ is set by the source spectrum \emph{at the cutoff};
+(b) that spectrum is the stored shell energy at $\ell\approx N$; (c) square and compare with $\fsp$.
+
+\paragraph{(a) Far field of a windowed source.} Locally $g_k=K_k*g$, i.e.\ $\hat g_k=\hat K_k\hat g$. For a compact,
+smooth source the large-$r$ behaviour of $g_k(r\hat{\mathbf x})=(2\pi)^{-3}\int\hat K_k\hat g\,e^{i\qq\cdot\mathbf x}\dd^3q$
+comes from the only non-smooth place of the integrand, the edge $|\qq|=\kappa$ of the window, and on that sphere from
+the two stationary points $\qq=\pm\kappa\hat{\mathbf x}$. A point source of mass $M$ has $\hat g\equiv M$ and gives
+$M K_k$; a general source gives the same asymptotics with $M$ replaced by $\hat g(\pm\kappa\hat{\mathbf x})$:
+\begin{equation}
+  |g_k(r\hat{\mathbf x})|\lesssim\big|\hat g(\kappa\hat{\mathbf x})\big|\,K_k(0)\,\frac{(2k+3)!!}{(\kappa r)^{2+k}}
+  =a^k\,\frac{2^k\,k!}{2\pi^2}\,\kappa^3\,\big|\hat g(\kappa\hat{\mathbf x})\big|\,(\kappa r)^{-(2+k)} .
+  \label{eq:far}
+\end{equation}
+Only the part of $g$ that lives \emph{at the cutoff wavenumber} rings. A beam resolved by the basis has
+$|\hat g(\kappa)|\approx M e^{-\sigma^2\kappa^2/2}$ (width $\sigma$ in $g$) and hardly rings; an unresolved beam has
+$|\hat g(\kappa)|\approx M$ and rings with the full kernel.
+
+\paragraph{(b) The spectrum at the cutoff is the stored shell energy.} By the WKB relation a shell $\ell$ near $\xxi_0$
+is the sphere $s^2q^2=2\ell+3-|\xxi_0|^2$, so $\dd\ell=s^2q\dd q$. Plancherel per shell:
+\begin{equation}
+  E_\ell\dd\ell=\frac{1}{(2\pi)^3}\,4\pi q^2\,\big\langle|\hat g|^2\big\rangle_q\dd q
+  \quad\Longrightarrow\quad
+  E_\ell=\frac{q\,\langle|\hat g(q)|^2\rangle}{2\pi^2s^2},\qquad
+  \big\langle|\hat g(\kappa_0)|^2\big\rangle=\frac{2\pi^2s^2}{\kappa_0}\,\Eb ,
+  \label{eq:shellmap}
+\end{equation}
+$\langle\cdot\rangle$ the average over directions. The stored $E_\ell$ near $\ell=N$ is thus a direct measurement of
+the ringing source. For two beams the spectrum is modulated by their interference,
+$\cos^2(\sqrt{2\ell+1}\,a_b/s)$ for beams at $\pm a_b$ (note\_spectral\_windows); $\Eb$ is the average over the last
+period, not the value at a dip or a hump.
+
+\paragraph{(c) Square and compare.} Insert \eqref{eq:shellmap} into the square of \eqref{eq:far}:
+\begin{equation}
+  H_k=a^{2k}\frac{4^k(k!)^2}{4\pi^4}\,\kappa_0^6\cdot\frac{2\pi^2s^2}{\kappa_0}\Eb\,(\kappa_0r)^{-2(2+k)}
+  =\frac{a^{2k}\Gamma(k+1)^24^k}{2\pi^2}\,s^2\kappa_0^5\Eb\,(\kappa_0r)^{-2(2+k)} ,
+\end{equation}
+which is \eqref{eq:H}; $s^2\kappa_0^5\Eb$ has the units of $f$. Setting $H_k=\fsp$ and not going inside the main lobe
+gives \eqref{eq:rstar}.
+
+\begin{center}\small
+\begin{tabular}{cccccc}
+\toprule
+$k$ & 0 & 1 & 2 & 3 & 4\\
+\midrule
+$C_k$ ($a=1$) & 0.051 & 0.20 & 3.2 & 117 & 7470\\
+exponent of $H_k$ in $\kappa r$ & $-4$ & $-6$ & $-8$ & $-10$ & $-12$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{intuition}
+The height of the windowed tail is ``how much of $g$ sits at the edge of what the basis can resolve'' times ``how fast
+the window's kernel forgets it''. The first factor is in the data: the last stored shells. If the spectrum has
+decayed by $\ell=N$ ($\Eb$ tiny), any window is clean and the contour follows the VDF. If the spectrum is still flat at
+$N$ (a cold beam in a wide basis, large $\delta$), the edge of the band carries a large fraction of $g$ and the window
+has to fight a large $\Lambda$. A stronger window steepens the power law but widens the lobe and raises the prefactor,
+so there is a best $k$ for each $\Lambda$, and a smallest achievable $r^\ast$ that no window can beat.
+\end{intuition}
+
+\paragraph{Order of magnitude for the example (rough, to be redone in Stage 2).} Reading
+$\Eb\approx10^{-2}n$ from Fig.~\ref{fig:inverse1} (middle) ($n=2\times10^6$\,m$^{-3}$) and using $s=1.92\times10^5$\,m/s,
+$\kappa_0=4.3\times10^{-5}$\,s/m, $\fsp=10^{-15}$: $s^2\kappa_0^5\Eb\approx1\times10^{-7}$ and
+$\Lambda\approx10^8$. Then \eqref{eq:rstar} gives, with $1/\kappa_0=23$\,km/s:
+\begin{center}\small
+\begin{tabular}{cccccc}
+\toprule
+$k$ & 0 & 1 & 2 & 3 & 4\\
+\midrule
+$(C_k\Lambda)^{1/(2(2+k))}$ & 48 & 17 & 12 & 10 & 9.8\\
+lobe $j_{3/2+k,1}$ & 4.5 & 5.8 & 7.0 & 8.2 & 9.4\\
+$r_k^\ast$ [km/s] & $\sim$1100 & $\sim$390 & $\sim$270 & $\sim$240 & $\sim$230\\
+\bottomrule
+\end{tabular}
+\end{center}
+Plain and Ces\`aro: above $\fsp$ out to $|v_x|\gtrsim600$\,km/s from beams at $\pm230$\,km/s, i.e.\ across the whole
+stored region, as in Fig.~\ref{fig:inverse1}. The best window is $k\approx4$ (lobe-limited beyond), and even then $r^\ast\approx230$\,km/s,
+wider than the beams' own support at $\fsp$. If this holds up, no inverse window can localise these beams at $N=33$:
+the limit is the basis scale $s$ from the global $v_{th}$ (a forward choice), consistent with the earlier finding that
+the basis radius is several times the beam size.
+
+\paragraph{Relation to the uniform $\delta$ floor.} The estimate $e_\delta^2=\delta^2n/V_N$,
+$V_N=\tfrac43\pi(s\sqrt{2N})^3$, spreads the energy \emph{beyond} $N$ uniformly over the basis ball. The ringing is
+neither uniform nor made of that energy: it is the energy \emph{at} $N$, concentrated around the sources with a
+power-law envelope. $e_\delta^2$ therefore underestimates the tail near the VDF and overestimates it far away (at $N=80$
+it sat two decades below the plain rings; at $N=33$ it is $14\,\fsp$). It is kept out of the figures for now.
+
+\begin{caveat}
+\begin{itemize}
+  \item \textbf{Locality.} \eqref{eq:H} assumes the basis looks like a Fourier basis over the distance $r$; $\kappa$
+        decreases away from $\uu$ \eqref{eq:kappa} and nothing propagates beyond $R_N$.
+  \item \textbf{Direction.} \eqref{eq:far} needs $|\hat g|$ in the direction of observation; the shell energy gives its
+        angular mean. Two beams interfere along their axis; directional spectra (riesz branch,
+        \texttt{plot\_dir\_spectra.py}) are the refinement.
+  \item \textbf{Several sources} share $\Eb$ (two equal beams: half each) and add coherently; the envelope uses
+        the incoherent sum.
+  \item \textbf{Squaring.} $g_k$ oscillates; $H_k$ is the envelope of $f_k$, the actual curve has notches below it.
+  \item \textbf{Grid.} Discrete sums, $\Delta v$ against $1/\kappa$, the finite box.
+\end{itemize}
+\end{caveat}
+
+%==========================================================================================================
+\section{How to test it}\label{sec:tests}
+\begin{enumerate}
+  \item \textbf{Kernel} (no data). Compute $K_k(\vv,\vv_0)=\sum_{|\alpha|<N}(1-|\alpha|/N)^k\varphi_\alpha(\vv)
+        \varphi_\alpha(\vv_0)$ along lines through $\vv_0$ (factorised into 1D bases) for $N=20,33,50$,
+        $k=0,\dots,4$, $|\xxi_0|=0,1,2$. Check the lobe radius $j_{3/2+k,1}/\kappa_0$, the peak ratios, the prefactor
+        $(2k+3)!!$, the exponent $2+k$, and the factor $a^k$.
+  \item \textbf{Two-stream $t=0$} (stored data only). Predict $H_k(r)$ from $\Eb$ and compare with the measured
+        $f_k$ along the cut for $k=0,\dots,4$: envelope and crossing radius $r^\ast_k$.
+  \item \textbf{Other VDFs.} TSI set (20 VDFs, beams and hot) and reconnection cells (hot, resolved): the prediction
+        must not over-predict for steep spectra.
+  \item Only then: use $r^\ast_k$ to choose $k$ per VDF, or to flag VDFs where no window can place the support.
+\end{enumerate}
+
+%==========================================================================================================
+\appendix
+\section{The 3D Bochner--Riesz kernel}\label{app:kernel}
+For a radial multiplier $m(q)$ in 3D, the inverse transform is
+$K(r)=(2\pi)^{-3/2}r^{-1/2}\int_0^\infty m(q)\,q^{3/2}J_{1/2}(qr)\dd q$. With $m=(1-q^2/\kappa^2)_+^k$ and
+$q=\kappa t$,
+\begin{equation}
+  K_k(r)=\frac{\kappa^{5/2}}{(2\pi)^{3/2}r^{1/2}}\int_0^1(1-t^2)^k\,t^{3/2}J_{1/2}(\kappa rt)\dd t .
+\end{equation}
+Sonine's integral, $\int_0^1(1-t^2)^kt^{\nu+1}J_\nu(zt)\dd t=2^k\Gamma(k+1)J_{\nu+k+1}(z)/z^{k+1}$, with $\nu=1/2$
+gives
+\begin{equation}
+  K_k(r)=\frac{\kappa^3\,2^k\,\Gamma(k+1)}{(2\pi)^{3/2}}\,\frac{J_{k+3/2}(\kappa r)}{(\kappa r)^{k+3/2}} .
+\end{equation}
+At the origin $J_\nu(z)/z^\nu\to1/(2^\nu\Gamma(\nu+1))$, so
+$K_k(0)=\kappa^3\,k!/\big(8\pi^{3/2}\Gamma(k+5/2)\big)=\kappa^3\,2^kk!/\big(2\pi^2(2k+3)!!\big)$; for $k=0$ this is
+$\kappa^3/6\pi^2$, the volume of the $\qq$-ball over $(2\pi)^3$, as it must be. For $\kappa r\gg1$,
+$|J_\nu(z)|\le\sqrt{2/\pi z}$ gives $|K_k(r)|\le\kappa^3\,2^kk!\,(2\pi^2)^{-1}(\kappa r)^{-(2+k)}
+=K_k(0)\,(2k+3)!!\,(\kappa r)^{-(2+k)}$. For non-integer $k$ use $(2k+3)!!=2^{k+2}\Gamma(k+5/2)/\sqrt\pi$.
+
+\begin{thebibliography}{9}
+\bibitem{thangavelu2} S.~Thangavelu, Summability of Hermite expansions. II, \emph{Trans.\ Amer.\ Math.\ Soc.}
+  \textbf{314} (1989).
+\bibitem{stein} E.~M.~Stein, \emph{Harmonic Analysis}, Princeton (1993), Ch.~IX (Bochner--Riesz means).
+\bibitem{watson} G.~N.~Watson, \emph{A Treatise on the Theory of Bessel Functions}, 2nd ed., Cambridge (1944),
+  \S12.11 (Sonine's integral).
+\end{thebibliography}
+
+\end{document}

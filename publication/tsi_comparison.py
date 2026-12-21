@@ -1,23 +1,37 @@
-"""Two-stream (counter-streaming proton beams along B) run with the Hermite roundtrip vs the original run.
+"""Two-stream (counter-streaming proton beams along B): VDFs of the original run and of the Cesaro+rescale Hermite
+round-trip run at a few times.
 
-    python3 publication/tsi_comparison.py
+    python3 publication/tsi_comparison.py [--files 1 30 60] [--cell 64]
 
-On turso: `module load Python/3.12.16` and use the installed analysator package (`import analysator`); the old clone
-in ~/analysator does not work with the current matplotlib.
+On turso: `module load Python/3.12.16` and use the installed analysator package (`import analysator`).
+The time series, error growth, x-t maps, phase space and the earlier VDF figures are in tsi_comparison_experiments.py.
 
-The runs use the same cfg except [Asterix] hermite_roundtrip (and t_max). Every figure goes
-to PLOTDIR:
-  tsi_timeseries.png      dB_perp^2, E^2, total mass, T_par / T_perp, velocity blocks, mean Hermite order vs t
-  tsi_error_growth.png    difference of each run from REF vs t, per bulk file: relative L2 norm over x of rho, T_par,
-                          T_perp (divided by the norm of REF at that time) and of Vx, By (divided by the largest norm of
-                          REF over the run, as they start near 0), and the relative change of the total block count
-  tsi_xt.png              x-t maps of By, rho, Vx, one row per run
-  tsi_phase_space.png     f(x, vx) integrated over vy, vz at the bulk files FILES, one row per run
-  tsi_vdf_cell<C>_f<I>    1D cuts and projections of the VDF of cell CELL in bulk file VDF_FILE, both runs
-Runs may have different lengths: the time series use every bulk file of each run, the snapshots only files that
-exist in all runs. File i of the runs is at nearly, not exactly, the same time (dynamic dt): the actual t is shown.
+The round-trip run replaces every VDF by its Hermite round trip (forward transform with max order 80 and tolerance
+0.003, hybrid reconstruction rescaled to the stored density; vlasiator_hermite hermite_cesaro f02fbd7d) on the step
+before each bulk write, so its bulk file i holds round-tripped VDFs. Bulk file 0 is the initial state, before any round
+trip. File i of the two runs is at nearly, not exactly, the same t (dynamic dt): the actual t is shown.
+
+One row per bulk file, spatial cell CELL:
+  1  original: f on the vx-vy slice through the peak of the original VDF, log scale from the sparsity threshold sp_th
+     to the maximum of the original on the slice, so the coloured region is what lies above sp_th
+  2  Cesaro+rescale round trip: the same slice and colour scale
+  3  cut along vx through the peak of the original, both runs, sp_th dotted
+Velocity window of a row: the stored extent (kept blocks, halo included) of both VDFs on the slice.
+Output: PLOTDIR/tsi_vdf_recon.png and .pdf.
+
+Fields and growth rate (every bulk file of both runs; B0 is along x, so By, Bz are the perturbation):
+  1  <dB_perp^2> = <By^2 + Bz^2> (box mean) vs t, log, with the exponential fitted over the fit window
+  2  <|E|^2>, idem
+  3  <|dV|^2> = <|V - <V>|^2>
+  4  local growth rate gamma(t) = 1/2 d ln<dB_perp^2>/dt, fit window shaded
+  5  profile error of B_perp = (By, Bz) and of E in %: ||X_rec - X_orig|| / ||X_orig|| over x at each bulk file
+  6  the same for rho, V, T_par, T_perp
+gamma = half the least-squares slope of ln<dB_perp^2> (or ln<|E|^2>) over the fit window: from the minimum of
+<dB_perp^2> of the original (after the initial transient) to the first file where it reaches 1 % of its peak; the same
+files for both runs, each with its own t. File i of the two runs can be up to ~0.1 s apart; in the exponential phase
+this alone gives a profile error of order gamma * dt. Output: PLOTDIR/tsi_fields.png and .pdf.
 """
-import os, re, sys, glob
+import os, sys, argparse
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
@@ -27,219 +41,191 @@ from matplotlib.colors import LogNorm
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import analysator as pt
 from tools import vdf_tools as vt
-from plot_routines import plot_tools
+from tsi_comparison_experiments import read_run
 plt.rcParams['text.usetex'] = False
 
 RUNDIR  = '/home/ivanzait/proj/RUNS'
-RUNS    = {'original': f'{RUNDIR}/two_stream_original',              # label -> run directory
-           'hybrid roundtrip': f'{RUNDIR}/two_stream_hermite_roundtrip'}
-REF      = 'original'      # reference run of the error-growth figure
-FILES    = [0, 3, 6, 10]   # bulk files for the phase-space snapshots
-CELL     = 64              # cell id for the VDF figure
-VDF_FILE = 10              # bulk file for the VDF figure
-PLOTDIR  = os.path.join(os.path.dirname(__file__), '..', 'plots', 'publication')
-KB, MP   = 1.380649e-23, 1.67262192e-27
+RUNS    = {'original': f'{RUNDIR}/TSI/two_stream_original',                  # label -> run directory; first = reference
+           'Cesaro+rescale round trip': f'{RUNDIR}/TSI/two_stream_hermite_rescale'}
+FILES   = [1, 30, 60]   # bulk files, one row each
+CELL    = 64            # spatial cell id
+LINEAR_END = 0.01       # fit window ends where <dB_perp^2> first reaches this fraction of its peak
+PLOTDIR = os.path.join(os.path.dirname(__file__), '..', 'plots', 'publication')
 
 
-################################
-########    READING    #########
-################################
-
-def bulk_files(rundir):
-    return sorted(glob.glob(os.path.join(rundir, 'bulk.*.vlsv')))
-
-
-def bulk_file(rundir, i):
-    return os.path.join(rundir, f'bulk.{i:07d}.vlsv')
-
-
-def read_snapshot(reader):
-    """Spatial profiles of one bulk file, cells sorted by id (= by x in this 1D run)."""
-    order = np.argsort(reader.read_variable('CellID'))
-    vg = lambda name: np.asarray(reader.read_variable(name))[order]
-    fg = lambda name: np.asarray(reader.read_fsgrid_variable(name)).reshape(-1, 3)
-    rho, v, pdiag = vg('proton/vg_rho'), vg('proton/vg_v'), vg('proton/vg_ptensor_diagonal')
-    return dict(t=float(reader.read_parameter('time')),
-                x=np.array([reader.get_cell_coordinates(c)[0] for c in np.sort(reader.read_variable('CellID'))]),
-                rho=rho, v=v, blocks=vg('proton/vg_blocks'),
-                t_par=pdiag[:, 0] / (rho * KB),                         # B0 along x
-                t_perp=0.5 * (pdiag[:, 1] + pdiag[:, 2]) / (rho * KB),
-                b=fg('fg_b'), e=fg('fg_e'))
-
-
-def read_run(rundir):
-    """Every bulk file of a run as a list of read_snapshot dicts."""
-    return [read_snapshot(pt.vlsvfile.VlsvReader(f)) for f in bulk_files(rundir)]
-
-
-def hermite_orders(rundir):
-    """(t, mean Hermite order over cells) from the (HERMITE-RT) lines of logfile.txt; empty without the roundtrip."""
-    pat = re.compile(r'\(HERMITE-RT\) tstep \d+ t ([-\d.eE+]+) \w+: (?:\w+, )?\d+ cells, mean order ([\d.]+)')
-    with open(os.path.join(rundir, 'logfile.txt')) as fh:
-        rows = [tuple(map(float, m.groups())) for m in map(pat.search, fh) if m]
-    return np.array(rows).reshape(-1, 2).T
-
-
-def reduced_vx(reader, cellid, vlim, vlen, dv):
-    """f(vx) integrated over vy, vz [s m^-4] from the stored velocity cells of one spatial cell."""
-    vdf = reader.read_velocity_cells(cellid, 'proton')
-    vcells = np.fromiter(vdf.keys(), dtype=np.int64)
-    f = np.fromiter(vdf.values(), dtype=np.float64)
-    ix = np.round((reader.get_velocity_cell_coordinates(vcells)[:, 0] + vlim - dv / 2) / dv).astype(int)
-    ok = (ix >= 0) & (ix < vlen)
-    return np.bincount(ix[ok], weights=f[ok] * dv * dv, minlength=vlen)
-
-
-def phase_space(reader):
-    """(x, vx axis, f(x, vx)) of one bulk file, rows = cells sorted by id."""
+def load(rundir, i, cellid):
+    """Dense VDF of one cell of bulk file i with its velocity mesh, sp_th and t."""
+    reader = pt.vlsvfile.VlsvReader(os.path.join(rundir, f'bulk.{i:07d}.vlsv'))
     vlim, vlen, dv = vt.get_vdf_parameters(reader)
-    cells = np.sort(reader.read_variable('CellID'))
-    fxv = np.array([reduced_vx(reader, int(c), vlim, vlen, dv) for c in cells])
-    x = np.array([reader.get_cell_coordinates(c)[0] for c in cells])
-    return x, vt.velocity_axis(vlim, vlen, dv), fxv
+    cube = vt.build_cube(cellid, reader, vlim, vlen, dv).astype(np.float64)
+    return dict(cube=cube, v=vt.velocity_axis(vlim, vlen, dv) / 1e3, dv=dv, sp_th=vt.get_sparse_threshold(reader),
+                t=float(reader.read_parameter('time')))
 
 
-################################
-########    FIGURES    #########
-################################
+def window(slices, v):
+    """(vx range, vy range) [km/s] of the stored cells (f != 0) of all slices, half a cell outside the outer cells."""
+    stored = np.any([s != 0 for s in slices], axis=0)
+    iy, ix = np.nonzero(stored)
+    half = 0.5 * (v[1] - v[0])
+    return (v[ix.min()] - half, v[ix.max()] + half), (v[iy.min()] - half, v[iy.max()] + half)
 
-def fig_timeseries(series, orders):
-    fig, ax = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+
+def figure(rows, cellid):
+    labels = list(RUNS)
+    fig, ax = plt.subplots(len(rows), 3, figsize=(16, 4.6 * len(rows)), constrained_layout=True, squeeze=False,
+                           gridspec_kw=dict(width_ratios=[1, 1, 1.15]))
+    for r, (i, data) in enumerate(rows.items()):
+        ref = data[labels[0]]
+        v, sp_th = ref['v'], ref['sp_th']
+        iz, iy, ix = np.unravel_index(np.argmax(ref['cube']), ref['cube'].shape)
+        slices = [data[k]['cube'][iz] for k in labels]                        # f[iy, ix] at vz of the peak
+        norm = LogNorm(sp_th, slices[0].max())
+        cmap = plt.get_cmap('Spectral_r').copy()
+        cmap.set_under('white')
+        xlim, ylim = window(slices, v)
+        for c, (k, s) in enumerate(zip(labels, slices)):
+            a = ax[r, c]
+            im = a.pcolormesh(v, v, np.where(s > 0, s, np.nan), norm=norm, cmap=cmap, shading='nearest')
+            a.set(title=f'{k}, t = {data[k]["t"]:.2f} s', xlabel='vx [km/s]', ylabel='vy [km/s]', xlim=xlim,
+                  ylim=ylim, aspect='equal')
+        fig.colorbar(im, ax=ax[r, 1], label=r'f [s$^3$ m$^{-6}$]', extend='min')
+
+        a = ax[r, 2]
+        for k, style in zip(labels, (dict(color='k', lw=2.0), dict(color='C1', lw=1.4, ls='--'))):
+            cut = data[k]['cube'][iz, iy, :]
+            a.semilogy(v, np.where(cut > 0, cut, np.nan), label=k, **style)
+        a.axhline(sp_th, color='k', ls=':', lw=1.0, label='sparsity threshold')
+        a.set(title=f'cut along vx at (vy, vz) = ({v[iy]:.0f}, {v[iz]:.0f}) km/s', xlabel='vx [km/s]',
+              ylabel=r'f [s$^3$ m$^{-6}$]', xlim=xlim)
+        a.legend(fontsize=8, loc='upper right')
+    fig.suptitle(f'two-stream, cell {cellid}: original vs Cesaro+rescale Hermite round trip')
+    return fig
+
+
+def field_series(snaps):
+    """Box means vs t of one run: <dB_perp^2>, <|E|^2>, <|dV|^2>."""
+    t = np.array([s['t'] for s in snaps])
+    db2 = np.array([np.mean(s['b'][:, 1] ** 2 + s['b'][:, 2] ** 2) for s in snaps])
+    e2 = np.array([np.mean(np.sum(s['e'] ** 2, axis=1)) for s in snaps])
+    dv2 = np.array([np.mean(np.sum((s['v'] - s['v'].mean(axis=0)) ** 2, axis=1)) for s in snaps])
+    return dict(t=t, db2=db2, e2=e2, dv2=dv2)
+
+
+def fit_window(db2):
+    """File indices (first, last) of the linear phase: minimum of db2 to the first file at LINEAR_END of its peak."""
+    k0 = int(np.argmin(db2))
+    k1 = k0 + int(np.argmax(db2[k0:] >= LINEAR_END * db2.max()))
+    return k0, k1
+
+
+def growth_rate(t, w, k0, k1):
+    """(gamma, intercept) of w ~ exp(2 gamma t + b) fitted over files k0..k1."""
+    slope, b = np.polyfit(t[k0:k1 + 1], np.log(w[k0:k1 + 1]), 1)
+    return 0.5 * slope, b
+
+
+def profile_errors(snaps, ref):
+    """Relative L2 errors over x of each field, file i of the run against file i of ref."""
+    pairs = list(zip(snaps, ref))
+    get = {'B_perp': lambda s: s['b'][:, 1:], 'E': lambda s: s['e'], 'rho': lambda s: s['rho'], 'V': lambda s: s['v'],
+           'T_par': lambda s: s['t_par'], 'T_perp': lambda s: s['t_perp']}
+    return {k: np.array([np.linalg.norm(f(s) - f(r)) / np.linalg.norm(f(r)) for s, r in pairs]) for k, f in get.items()}
+
+
+def fields_figure(series, err, k0, k1, gammas):
+    labels = list(series)
+    styles = (dict(color='k', lw=2.0), dict(color='C1', lw=1.4, ls='--'))
+    fig, ax = plt.subplots(2, 3, figsize=(17, 9), constrained_layout=True)
     ax = ax.ravel()
-    for label, snaps in series.items():
-        t = np.array([s['t'] for s in snaps])
-        mass0 = snaps[0]['rho'].sum()
-        ax[0].semilogy(t, [np.mean(s['b'][:, 1] ** 2 + s['b'][:, 2] ** 2) * 1e18 for s in snaps], label=label)
-        ax[1].semilogy(t, [np.mean(np.sum(s['e'] ** 2, axis=1)) for s in snaps], label=label)
-        ax[2].plot(t, [s['rho'].sum() / mass0 - 1 for s in snaps], label=label)
-        l, = ax[3].plot(t, [np.mean(s['t_par']) / 1e6 for s in snaps], label=f'{label}, $T_\\parallel$')
-        ax[3].plot(t, [np.mean(s['t_perp']) / 1e6 for s in snaps], ls='--', color=l.get_color(),
-                   label=f'{label}, $T_\\perp$')
-        ax[4].semilogy(t, [s['blocks'].sum() for s in snaps], label=label)
-        if orders[label].size:
-            ax[5].plot(*orders[label], label=label)
-    ax[0].set(title=r'$\langle \delta B_y^2 + \delta B_z^2 \rangle$', ylabel='nT$^2$')
-    ax[1].set(title=r'$\langle |E|^2 \rangle$', ylabel='V$^2$/m$^2$')
-    ax[2].set(title='total mass, relative change', ylabel=r'$M/M_0 - 1$')
-    ax[3].set(title=r'mean temperature ($B_0 \parallel x$)', ylabel='MK')
-    ax[4].set(title='velocity blocks, all cells', ylabel='blocks')
-    ax[5].set(title='Hermite roundtrip: mean order over cells', ylabel='order')
+    t0, t1 = series[labels[0]]['t'][[k0, k1]]
+    for k, st in zip(labels, styles):
+        f = series[k]
+        for j, (name, w) in enumerate((('db2', f['db2']), ('e2', f['e2']), ('dv2', f['dv2']))):
+            ax[j].semilogy(f['t'], w, label=k + (f', $\\gamma$ = {gammas[k][name]:.4f} s$^{{-1}}$'
+                                                 if name in gammas[k] else ''), **st)
+            if name in gammas[k]:
+                g, b = gammas[k][name + '_fit']
+                tt = f['t'][k0:k1 + 1]
+                ax[j].semilogy(tt, np.exp(2 * g * tt + b), color=st['color'], lw=0.8, ls=':')
+        gl = 0.5 * np.gradient(np.log(f['db2']), f['t'])
+        ax[3].plot(f['t'], gl, label=k, **st)
+        lo, hi = gl[k0:].min(), gl[k0:].max()                       # before k0: the initial transient, off scale
+        ax[3].set_ylim(lo - 0.1 * (hi - lo), hi + 0.1 * (hi - lo))
+    t = series[labels[0]]['t'][:len(next(iter(err.values())))]
+    for name, c in (('B_perp', 'C0'), ('E', 'C3')):
+        ax[4].semilogy(t, 100 * err[name], color=c, label=name.replace('_perp', r'$_\perp$'))
+    for name, c in (('rho', 'C0'), ('V', 'C2'), ('T_par', 'C3'), ('T_perp', 'C4')):
+        ax[5].semilogy(t, 100 * err[name], color=c,
+                       label={'rho': r'$\rho$', 'V': 'V', 'T_par': r'$T_\parallel$', 'T_perp': r'$T_\perp$'}[name])
+    for a in ax[:4]:
+        a.axvspan(t0, t1, color='0.9', zorder=0)
+    rel = gammas[labels[1]]['db2'] / gammas[labels[0]]['db2'] - 1
+    ax[0].set(title=r'$\langle \delta B_\perp^2 \rangle = \langle B_y^2 + B_z^2 \rangle$' +
+              f'  ($\\gamma$ differs by {100 * rel:+.2f} %)', ylabel='T$^2$')
+    ax[1].set(title=r'$\langle |E|^2 \rangle$', ylabel='V$^2$ m$^{-2}$')
+    ax[2].set(title=r'$\langle |V - \langle V \rangle|^2 \rangle$', ylabel='m$^2$ s$^{-2}$')
+    ax[3].set(title=r'local growth rate $\frac{1}{2}\, d \ln \langle \delta B_\perp^2 \rangle / dt$', ylabel='s$^{-1}$')
+    ax[4].set(title=r'field profile error $\|X_{rec} - X_{orig}\| / \|X_{orig}\|$', ylabel='%')
+    ax[5].set(title=r'moment profile error $\|X_{rec} - X_{orig}\| / \|X_{orig}\|$', ylabel='%')
     for a in ax:
         a.set_xlabel('t [s]')
         a.legend(fontsize=8)
+    fig.suptitle(f'two-stream: original vs Cesaro+rescale Hermite round trip (shaded: fit window, '
+                 f'{t0:.1f}-{t1:.1f} s)')
     return fig
 
 
-def fig_error_growth(series, ref=REF):
-    """Difference of every run from `ref` per bulk file (file i of both runs, nearly the same t)."""
-    signed = (('Vx', lambda s: s['v'][:, 0]), ('By', lambda s: s['b'][:, 1]))
-    positive = ((r'$\rho$', lambda s: s['rho']), (r'$T_\parallel$', lambda s: s['t_par']),
-                (r'$T_\perp$', lambda s: s['t_perp']))
-    fig, ax = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
-    ax = ax.ravel()
-    base = series[ref]
-    for label, snaps in series.items():
-        if label == ref:
-            continue
-        pairs = list(zip(snaps, base))                       # file i of the run with file i of ref
-        t = [s['t'] for s, _ in pairs]
-        for j, (name, get) in enumerate(positive):
-            ax[j].semilogy(t, [np.linalg.norm(get(s) - get(r)) / np.linalg.norm(get(r)) for s, r in pairs], label=label)
-        for j, (name, get) in enumerate(signed):
-            scale = max(np.linalg.norm(get(r)) for r in base)
-            ax[3 + j].semilogy(t, [np.linalg.norm(get(s) - get(r)) / scale for s, r in pairs], label=label)
-        ax[5].plot(t, [s['blocks'].sum() / r['blocks'].sum() - 1 for s, r in pairs], label=label)
-    for j, (name, _) in enumerate(positive):
-        ax[j].set(title=f'{name}: relative L2 difference from {ref}')
-    for j, (name, _) in enumerate(signed):
-        ax[3 + j].set(title=f'{name}: L2 difference from {ref} / max$_t$ L2 norm of {ref}')
-    ax[5].set(title=f'velocity blocks, all cells: relative change from {ref}')
-    for a in ax:
-        a.set_xlabel('t [s]')
-        a.legend(fontsize=8)
-    return fig
-
-
-def fig_xt(series):
-    quantities = (('By [nT]', lambda s: s['b'][:, 1] * 1e9, 'RdBu_r'),
-                  (r'$\rho$ [cm$^{-3}$]', lambda s: s['rho'] / 1e6, 'viridis'),
-                  ('Vx [km/s]', lambda s: s['v'][:, 0] / 1e3, 'RdBu_r'))
-    fig, ax = plt.subplots(len(series), 3, figsize=(15, 4 * len(series)), constrained_layout=True, squeeze=False)
-    tmax = min(series[k][-1]['t'] for k in series)                   # common time range
-    for col, (name, get, cmap) in enumerate(quantities):
-        common = {k: [s for s in snaps if s['t'] <= tmax] for k, snaps in series.items()}   # colour range from these
-        maps = {k: np.array([get(s) for s in snaps]) for k, snaps in common.items()}
-        lim = max(np.abs(m).max() for m in maps.values())
-        vmin, vmax = (-lim, lim) if cmap == 'RdBu_r' else (min(m.min() for m in maps.values()),
-                                                           max(m.max() for m in maps.values()))
-        for row, (label, snaps) in enumerate(common.items()):
-            a = ax[row, col]
-            x = snaps[0]['x'] / 1e3
-            t = [s['t'] for s in snaps]
-            im = a.pcolormesh(x, t, maps[label], cmap=cmap, vmin=vmin, vmax=vmax, shading='nearest')
-            a.set(title=f'{label}: {name}', xlabel='x [km]', ylabel='t [s]', ylim=(0, tmax))
-        fig.colorbar(im, ax=list(ax[:, col]), location='bottom', shrink=0.8)
-    return fig
-
-
-def fig_phase_space(runs, files, decades=6):
-    fig, ax = plt.subplots(len(runs), len(files), figsize=(4 * len(files), 3.5 * len(runs)),
-                           constrained_layout=True, squeeze=False, sharex=True, sharey=True)
-    norm = None
-    for row, (label, rundir) in enumerate(runs.items()):
-        for col, i in enumerate(files):
-            reader = pt.vlsvfile.VlsvReader(bulk_file(rundir, i))
-            x, vx, fxv = phase_space(reader)
-            if norm is None:                                       # first panel sets the colour range for all
-                norm = LogNorm(fxv.max() * 10.0 ** -decades, fxv.max())
-            a = ax[row, col]
-            im = a.pcolormesh(x / 1e3, vx / 1e3, np.where(fxv > 0, fxv, np.nan).T, norm=norm, cmap='Spectral_r',
-                              shading='nearest')
-            a.set(title=f'{label}, t = {reader.read_parameter("time"):.1f} s', ylim=(-800, 800))
-            if row == len(runs) - 1:
-                a.set_xlabel('x [km]')
-            if col == 0:
-                a.set_ylabel('vx [km/s]')
-    fig.colorbar(im, ax=ax.ravel().tolist(), label=r'$\int f\, dv_y dv_z$ [s m$^{-4}$]', shrink=0.8)
-    return fig
-
-
-def fig_vdf(runs, cellid, i):
-    """1D cuts and projections of one cell in every run, via plot_routines.plot_tools."""
-    cubes, labels = [], []
-    for label, rundir in runs.items():
-        reader = pt.vlsvfile.VlsvReader(bulk_file(rundir, i))
-        vlim, vlen, dv = vt.get_vdf_parameters(reader)
-        cubes.append(vt.build_cube(cellid, reader, vlim, vlen, dv).astype(np.float64))
-        labels.append(f'{label}, t = {reader.read_parameter("time"):.1f} s')
-    sp_th = vt.get_sparse_threshold(reader)
-    return {'cuts_1D': plot_tools.vdf_figure(cubes, vlim, labels, dim=1, sp_th=sp_th),
-            'projections': plot_tools.vdf_2d(cubes, vlim, labels, reduce='sum')}
-
-
-def save(fig, name):
-    out = os.path.join(PLOTDIR, name)
-    fig.savefig(out, dpi=130)
+def fields(out_dir):
+    labels = list(RUNS)
+    snaps = {k: read_run(d) for k, d in RUNS.items()}
+    n = min(len(s) for s in snaps.values())
+    series = {k: field_series(s[:n]) for k, s in snaps.items()}
+    k0, k1 = fit_window(series[labels[0]]['db2'])
+    gammas = {}
+    for k, f in series.items():
+        gammas[k] = {}
+        for name in ('db2', 'e2'):
+            g, b = growth_rate(f['t'], f[name], k0, k1)
+            gammas[k][name], gammas[k][name + '_fit'] = g, (g, b)
+    err = profile_errors(snaps[labels[1]][:n], snaps[labels[0]][:n])
+    dt = np.abs(series[labels[1]]['t'] - series[labels[0]]['t'])
+    print(f'\n{n} bulk files; fit window files {k0}-{k1} (t = {series[labels[0]]["t"][k0]:.2f}-'
+          f'{series[labels[0]]["t"][k1]:.2f} s); largest time offset between the runs {dt.max():.3f} s')
+    for name, what in (('db2', '<dB_perp^2>'), ('e2', '<|E|^2>')):
+        g0, g1 = gammas[labels[0]][name], gammas[labels[1]][name]
+        print(f'gamma from {what:12s}: {labels[0]} {g0:.5f} 1/s, {labels[1]} {g1:.5f} 1/s, '
+              f'difference {100 * (g1 / g0 - 1):+.2f} %')
+    for i in range(0, n, 10):
+        print(f'file {i:3d} t = {series[labels[0]]["t"][i]:5.1f} s  ' +
+              '  '.join(f'{k} {100 * v[i]:.3g} %' for k, v in err.items()))
+    fig = fields_figure(series, err, k0, k1, gammas)
+    for ext in ('png', 'pdf'):
+        out = os.path.join(out_dir, f'tsi_fields.{ext}')
+        fig.savefig(out, dpi=150)
+        print(f'saved -> {out}')
     plt.close(fig)
-    print(f'saved -> {out}')
 
 
 def main():
-    os.makedirs(PLOTDIR, exist_ok=True)
-    n_common = min(len(bulk_files(d)) for d in RUNS.values())
-    files = [i for i in FILES if i < n_common]
-    print(f'{n_common} bulk files in every run; snapshots at files {files}, VDF of cell {CELL} at file {VDF_FILE}')
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('--files', type=int, nargs='+', default=FILES)
+    p.add_argument('--cell', type=int, default=CELL)
+    args = p.parse_args()
 
-    series = {label: read_run(d) for label, d in RUNS.items()}
-    orders = {label: hermite_orders(d) for label, d in RUNS.items()}
-    save(fig_timeseries(series, orders), 'tsi_timeseries.png')
-    save(fig_error_growth(series), 'tsi_error_growth.png')
-    save(fig_xt(series), 'tsi_xt.png')
-    save(fig_phase_space(RUNS, files), 'tsi_phase_space.png')
-    if VDF_FILE < n_common:
-        for name, fig in fig_vdf(RUNS, CELL, VDF_FILE).items():
-            fig.suptitle(f'two-stream, cell {CELL}, bulk file {VDF_FILE}')
-            save(fig, f'tsi_vdf_cell{CELL}_f{VDF_FILE}_{name}.png')
+    rows = {i: {k: load(d, i, args.cell) for k, d in RUNS.items()} for i in args.files}
+    for i, data in rows.items():
+        for k, d in data.items():
+            n = d['cube'].sum() * d['dv'] ** 3
+            print(f'file {i:3d} {k:26s} t = {d["t"]:6.2f} s  n = {n / 1e6:.6f} cm^-3  '
+                  f'f_max = {d["cube"].max():.3e}  stored cells = {(d["cube"] != 0).sum()}')
+    os.makedirs(PLOTDIR, exist_ok=True)
+    fig = figure(rows, args.cell)
+    for ext in ('png', 'pdf'):
+        out = os.path.join(PLOTDIR, f'tsi_vdf_recon.{ext}')
+        fig.savefig(out, dpi=150)
+        print(f'saved -> {out}')
+    plt.close(fig)
+    fields(PLOTDIR)
 
 
 if __name__ == '__main__':

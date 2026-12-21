@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reconstruction quality of a spectra-only run against its original, on one compute node.
-#   sbatch publication/run_quality.sh two_stream_original two_stream_hermite_spectra [extra args]
+#   sbatch publication/run_quality.sh TSI/two_stream_original TSI/two_stream_hermite_spectra [extra args]
 #SBATCH --time=02:00:00
 #SBATCH --job-name=herm_qual
 #SBATCH --partition=turso

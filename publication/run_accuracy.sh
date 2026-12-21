@@ -1,6 +1,6 @@
 #!/bin/bash
 # Accuracy of a roundtrip run against its original at one bulk file, on one compute node.
-#   sbatch publication/run_accuracy.sh reconnection_original reconnection_roundtrip [--file N --x-stride 20 ...]
+#   sbatch publication/run_accuracy.sh RECONNECTION/reconnection_original RECONNECTION/reconnection_roundtrip [--file N --x-stride 20 ...]
 #SBATCH --time=01:00:00
 #SBATCH --job-name=herm_acc
 #SBATCH --partition=turso

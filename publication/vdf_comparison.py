@@ -22,8 +22,8 @@ from tools import vdf_tools as vt
 plt.rcParams['text.usetex'] = False
 
 RUNDIR   = '/home/ivanzait/proj/RUNS'
-RUNS     = {'baseline':   f'{RUNDIR}/two_stream_original',          # first run = the reference
-            'round trip': f'{RUNDIR}/two_stream_hermite_roundtrip'}
+RUNS     = {'baseline':   f'{RUNDIR}/TSI/two_stream_original',          # first run = the reference
+            'round trip': f'{RUNDIR}/TSI/two_stream_hermite_roundtrip'}
 FILE     = 4         # bulk file index
 CELL     = 32        # spatial cell id
 VLIM_KM  = 600       # plotted velocity range [km/s]

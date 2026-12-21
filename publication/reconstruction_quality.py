@@ -1,8 +1,8 @@
 """Reconstruction quality of stored Hermite spectra against the original run, for every bulk file and VDF cell.
 
-    python3 publication/reconstruction_quality.py --orig two_stream_original --spectra two_stream_hermite_spectra
-    python3 publication/reconstruction_quality.py --orig reconnection_large_original \\
-            --spectra reconnection_large_spectra --file-stride 5 --cell-stride 4 --nproc 8
+    python3 publication/reconstruction_quality.py --orig TSI/two_stream_original --spectra TSI/two_stream_hermite_spectra
+    python3 publication/reconstruction_quality.py --orig RECONNECTION/reconnection_large_original \\
+            --spectra RECONNECTION/reconnection_large_spectra --file-stride 5 --cell-stride 4 --nproc 8
     python3 publication/reconstruction_quality.py --plot-only plots/metrics/two_stream_hermite_spectra_plain.npz
 
 On turso: `module load Python/3.12.16` (the installed analysator package).
@@ -10,7 +10,8 @@ On turso: `module load Python/3.12.16` (the installed analysator package).
 The spectra run writes only the forward transform (bulk_compressed.N.vlsv) and does not feed it back, so its
 dynamics are those of the original run: file N of both runs is the same state (the script checks the times).
 For each VDF cell present in both files the stored spectrum is reconstructed (--mode plain: f = g^2 of the
-truncated series; hybrid: the Vlasiator roundtrip's Cesaro contour; both then pass Vlasiator's block mask at sp_th)
+truncated series; hybrid: the Vlasiator roundtrip, Riesz contour of order vdf_tools.riesz_order, density rescaled;
+both then pass Vlasiator's block mask at sp_th)
 and compared with the original VDF (tools/quality_metrics.py):
     dn, du (in vth), dT     the three moments
     l2                      relative L2 error of f

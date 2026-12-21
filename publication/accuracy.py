@@ -1,7 +1,7 @@
 """Accuracy of a Hermite roundtrip run against its original run at one moment: fields and VDFs.
 
-    python3 publication/accuracy.py --orig reconnection_original --rt reconnection_roundtrip
-    python3 publication/accuracy.py --orig two_stream_original --rt two_stream_hermite_roundtrip --file 30
+    python3 publication/accuracy.py --orig RECONNECTION/reconnection_original --rt RECONNECTION/reconnection_roundtrip
+    python3 publication/accuracy.py --orig TSI/two_stream_original --rt TSI/two_stream_hermite_roundtrip --file 30
     python3 publication/accuracy.py --plot-only plots/metrics/accuracy_reconnection_original_vs_reconnection_roundtrip_f45.npz
 
 On turso: `module load Python/3.12.16`; for many cells use publication/run_accuracy.sh on a compute node.
@@ -40,7 +40,7 @@ FIELDS = {'B': 'vg_b_vol', 'E': 'vg_e_vol', 'rho': 'proton/vg_rho', 'V': 'proton
 
 
 def rundir(name):
-    return name if os.sep in name else os.path.join(RUN_DIR, name)
+    return name if os.path.isdir(name) else os.path.join(RUN_DIR, name)
 
 
 def bulk(run, i):
