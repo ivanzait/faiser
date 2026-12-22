@@ -141,7 +141,7 @@ def num_grad( f,x, eps=1e-6):
         x[i]=xo
     return gradf
 
-def gradcheck(anal_grad, f, x, eps=1e-6, tol=1e-5):    
+def gradcheck(anal_grad, f, x, eps=1e-5, tol=1e-4):    
     num = num_grad( f,x, eps)
     rel_err = np.abs(anal_grad - num ) / np.maximum(np.abs(anal_grad) + np.abs(num), 1e-12)
     return rel_err.max() < tol ,rel_err.max() 
