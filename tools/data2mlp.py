@@ -91,6 +91,27 @@ def build_xy(cellid, vdf_reader, S, vlim, vlen, pop="proton"):
     return X, Y
 
 
+
+def build_xy_multi_t(vlsv_dir, hermite_dir, t_range, FEATURES, cellid=32 ):
+    X,Y = [],[]
+    for t in t_range:
+
+        vlsvfile = vlsv_dir + 'bulk.' + str(t).zfill(7) + '.vlsv'
+        reader = pt.vlsvfile.VlsvReader(vlsvfile)
+        vlim, vlen, dv = vt.get_vdf_parameters(reader)
+
+        hermitefile = hermite_dir + 'bulk_compressed.' + str(t).zfill(7) + '.vlsv'
+        reader_hermite = pt.vlsvfile.VlsvReader(hermitefile)
+        all_spectra_data = vt.read_spectra(reader_hermite, pop="proton")
+        print(t, vt.get_cell_spectra(all_spectra_data, cellid)["delta"])
+
+        Xt, Yt, meta_t =  build_xy(cellid, reader, all_spectra_data , vlim, vlen, FEATURES, pop="proton")
+        idx = np.random.choice(len(Xt), min(10000,len(Xt)) , replace=False)
+        X.append(Xt[idx]), Y.append(Yt[idx])
+
+    return np.vstack(X), np.vstack(Y)
+
+
 RUN_DIR = '/home/ivanzait/proj/RUNS/TSI/two_stream_original/'
 i = 40
 bulkfile = RUN_DIR + 'bulk.0000046.vlsv'
@@ -104,6 +125,16 @@ r = pt.vlsvfile.VlsvReader(bulk_compressed)
 
 all_spectra_data = read_spectra(r)
 cell_spectra_data = get_cell_spectra(all_spectra_data, cellid )
+
+c2, lmn, N = cell_spectra_data['c']**2, cell_spectra_data['lmn'],cell_spectra_data['N']
+Projections3 = np.zeros([3,N])
+for a in range(3):
+    o1, o2 = (a + 1) % 3, (a+2)%3
+    np.add.at(Projections3[a], lmn[:, a], c2* (1 + lmn[:,o1]/N)*(1 + lmn[:,o2]/N ) ) ## weighted projections
+Projections3/=Projections3.sum(axis=1, keepdims=True)
+P_int_weighted = (Projections3*np.arange(N)).sum(1)/N ## here we integrate each projection with weight proportional to the distance along the axis
+print(P_int_weighted)
+print('C2:', c2)
 
 d = load_sparse_vdf(cellid, reader, vlim, dv, pop="proton")
 

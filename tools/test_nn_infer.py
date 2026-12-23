@@ -27,14 +27,14 @@ def reconstruct_corrected(model, X, ijk, s, vlen):
 def main():
 
     RUN_DIR = '/home/ivanzait/proj/RUNS/TSI/two_stream_original/'
-    bulkfile = RUN_DIR + 'bulk.0000017.vlsv'
+    bulkfile = RUN_DIR + 'bulk.0000035.vlsv'
     cellid=32
 
     reader = pt.vlsvfile.VlsvReader(bulkfile)
     vlim, vlen, dv = vt.get_vdf_parameters(reader)
 
     RUN_DIR_HERMITE = '/home/ivanzait/proj/RUNS/TSI/two_stream_spectra_N42/'
-    bulk_compressed = RUN_DIR_HERMITE + 'bulk_compressed.0000017.vlsv'
+    bulk_compressed = RUN_DIR_HERMITE + 'bulk_compressed.0000035.vlsv'
     reader_compressed = pt.vlsvfile.VlsvReader(bulk_compressed)
     all_spectra_data = vt.read_spectra(reader_compressed, pop="proton")
 

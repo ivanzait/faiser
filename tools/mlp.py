@@ -1,6 +1,11 @@
 import numpy as np
 import vdf_tools as vt
 
+import os, sys
+sys.path.insert(0, "/home/ivanzait/analysator")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+import pytools as pt
+
 class MultiLayerPerceptron:
 
     def __init__(self, N_inputs, N_output, Nhidden ):                        
@@ -171,17 +176,28 @@ FEATURE_FN = {
     "xi": lambda c: c["xi"],        # 3 columns
     "g":  lambda c: c["g"],
     "delta_P":  lambda c: np.full(len(c["g"]), c["delta_P"]),
+    "P_int_weighted": lambda c: np.tile(c["P_int_weighted"], (len(c["g"]), 1)),   # 3 columns
 }
 
 def build_xy(cellid, vdf_reader, S, vlim, vlen, features, pop="proton"):
+
     dv = 2.0 * vlim / vlen
     vdf  = vt.load_sparse_vdf(cellid, vdf_reader, vlim, dv, pop)
     spec = vt.get_cell_spectra(S, cellid)
     s = np.sqrt(np.sum(spec["c"] ** 2) / spec["vth"] ** 3)
 
+    c2, lmn, N = spec['c']**2, spec['lmn'], int(spec['N'])
+    Projections3 = np.zeros([3,N])
+    for a in range(3):
+        o1, o2 = (a + 1) % 3, (a+2)%3
+        np.add.at(Projections3[a], lmn[:, a], c2* (1 + lmn[:,o1]/N)*(1 + lmn[:,o2]/N ) ) ## weighted projections
+    Projections3/=Projections3.sum(axis=1, keepdims=True)
+    P_int_weighted = (Projections3*np.arange(N)).sum(1)/N ## here we integrate each projection with weight proportional to the distance along the axis
+
     c = {"xi": transform_v_coordinates(vdf["v"], spec["vth"], spec["u"]),
          "g":  eval_g_on_cells(spec, vdf["ijk"], vlim, vlen) / s,
-         "delta_P": vt.get_cell_spectra(S, cellid)["delta"],
+         "delta_P":  float(spec["delta"]) ,
+         "P_int_weighted": P_int_weighted
          }
 
     X = np.column_stack([FEATURE_FN[k](c) for k in features])
@@ -190,7 +206,24 @@ def build_xy(cellid, vdf_reader, S, vlim, vlen, features, pop="proton"):
     return X, Y, {"ijk": vdf["ijk"], "f": vdf["f"], "s": s, "g_hat": c["g"], "q": q}
 
 
+def build_xy_multi_t(vlsv_dir, hermite_dir, t_range, FEATURES, cellid=32 ):
+    X,Y = [],[]
+    for t in t_range:
 
+        vlsvfile = vlsv_dir + 'bulk.' + str(t).zfill(7) + '.vlsv'
+        reader = pt.vlsvfile.VlsvReader(vlsvfile)
+        vlim, vlen, dv = vt.get_vdf_parameters(reader)
+
+        hermitefile = hermite_dir + 'bulk_compressed.' + str(t).zfill(7) + '.vlsv'
+        reader_hermite = pt.vlsvfile.VlsvReader(hermitefile)
+        all_spectra_data = vt.read_spectra(reader_hermite, pop="proton")
+        print(t, vt.get_cell_spectra(all_spectra_data, cellid)["delta"])
+
+        Xt, Yt, meta_t =  build_xy(cellid, reader, all_spectra_data , vlim, vlen, FEATURES, pop="proton")
+        idx = np.random.choice(len(Xt), min(10000,len(Xt)) , replace=False)
+        X.append(Xt[idx]), Y.append(Yt[idx])
+
+    return np.vstack(X), np.vstack(Y)
 
 
 

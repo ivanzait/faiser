@@ -18,11 +18,11 @@ def sgd_step( net, lr=0.001, dr1=0.9, dr2=0.99 ):
         l.vB = mom*l.vB - lr*l.dB; l.B += l.vB
 
 
-FEATURES = ["xi", "g"]
+FEATURES = ["xi", "g", "P_int_weighted"]
 
 RUN_DIR = '/home/ivanzait/proj/RUNS/TSI/two_stream_original/'
 bulkfile = RUN_DIR + 'bulk.0000012.vlsv'
-cellid=64
+cellid=32
 
 reader = pt.vlsvfile.VlsvReader(bulkfile)
 vlim, vlen, dv = vt.get_vdf_parameters(reader)
@@ -33,19 +33,22 @@ reader_h = pt.vlsvfile.VlsvReader(bulk_compressed)
 all_spectra_data = vt.read_spectra(reader_h, pop="proton")
 
 # data and standardization, as in the old class
-X, Y, meta = mlp.build_xy(cellid, reader, all_spectra_data, vlim, vlen, FEATURES)
+#X, Y, meta = mlp.build_xy(cellid, reader, all_spectra_data, vlim, vlen, FEATURES)
+t_range = [1, 4, 16, 32, 35, 40, 45, 50, 55, 60]
+X, Y = mlp.build_xy_multi_t(RUN_DIR, RUN_DIR_HERMITE, t_range, FEATURES, cellid=32 )
+
 mu, sd, sd_y = X.mean(0), X.std(0), Y.std()
 sd[sd < 1e-8] = 1.0
 Xs, Ys = (X - mu) / sd, Y / sd_y
 
 np.random.seed(23)
 idx = np.random.choice(len(X), min(60000, len(X)), replace=False)
-net = Sequential(Linear(4, 128), Tanh(), Linear(128, 64), Tanh(), Linear(64, 1))
+net = Sequential(Linear(7, 128), Tanh(), Linear(128, 64), Tanh(), Linear(64, 1))
 loss = MSE()
 
 b_size = 4096
-opt = Adam(lr=1e-3)
-for ep in range(100):
+opt = Adam(lr=1e-2)
+for ep in range(500):
     perm = np.random.permutation(idx)
     total = 0.0
     for i in range(0, len(perm), b_size):
